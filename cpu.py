@@ -19,27 +19,27 @@ class Y86Simulator:
             8: "r8", 9: "r9", 10: "r10", 11: "r11", 12: "r12", 13: "r13", 14: "r14"
         }
         self.mem_size = mem_size
-        self.memory = bytearray(mem_size)
-        self.PC = 0
+        self.memory = bytearray(mem_size)       # 内存
+        self.PC = 0                             # 程序计数器
         self.STAT = AOK
         
-        self.REG = {i: 0 for i in range(15)}
-        self.REG[RNONE] = 0 
+        self.REG = {i: 0 for i in range(15)}    #寄存器
+        self.REG[RNONE] = 0
         
-        self.CC = {"ZF": 1, "SF": 0, "OF": 0}
+        self.CC = {"ZF": 1, "SF": 0, "OF": 0}   #条件码寄存器 (Zero Flag, Sign Flag, Overflow Flag)
         
         # CPU 内部暂存器 / 数据通路状态变量 (用于在多周期状态机的各阶段间传递当前指令的数据)
-        self.icode = I_NOP
+        self.icode = I_NOP      #指令族和族内功能编号
         self.ifun = 0
-        self.rA = RNONE
+        self.rA = RNONE         #指令中编码的寄存器编号
         self.rB = RNONE
-        self.valC = 0
+        self.valC = 0           #指令常数、顺序地址
         self.valP = 0
-        self.valA = 0
+        self.valA = 0           #译码读出的两个操作数
         self.valB = 0
-        self.valE = 0
+        self.valE = 0           #运算结果或地址、条件判断结果
         self.valM = 0
-        self.Cnd = False
+        self.Cnd = False        #访存读出的 8 字节机器字
 
         self.trace = []
 
@@ -92,7 +92,7 @@ class Y86Simulator:
         if ifun == 6: return not (sf ^ of) and not zf 
         return False
 
-    # ---------------- 核心 FSM 逻辑 (需实现) ----------------
+    # ---------------- 核心 FSM 逻辑 ----------------
     
     def fetch(self):
         """
@@ -109,19 +109,62 @@ class Y86Simulator:
         
         提示: 使用 read_mem(addr, size) 读取内存。注意更新地址偏移量。
         """
-        if self.PC < 0 or self.PC >= self.mem_size:
-            self.STAT = ADR
-            return
-            
         byte0 = self.read_mem(self.PC, 1)
-        if self.STAT != AOK: return
-        
-        # 已经为你提取出了当前指令的操作码，请保留下方两条赋值，继续向下实现
+        if self.STAT != AOK:
+            return
+
         self.icode = byte0 >> 4
         self.ifun = byte0 & 0x0F
-        
-        # TODO: 请在此处实现取指阶段的完整逻辑
-        pass
+
+        if self.icode in (I_RRMOVQ, I_JMP):
+            max_ifun = 6
+        elif self.icode == I_ALU:
+            max_ifun = 3
+        else:
+            max_ifun = 0
+
+        if self.icode > I_POPQ or self.ifun > max_ifun:
+            self.STAT = INS
+            return
+        if self.icode == I_HALT:
+            self.STAT = HLT
+            return
+
+        need_reg = self.icode in (I_RRMOVQ, I_IRMOVQ, I_RMMOVQ, I_MRMOVQ, I_ALU, I_PUSHQ, I_POPQ)
+        need_valC = self.icode in (I_IRMOVQ, I_RMMOVQ, I_MRMOVQ, I_JMP, I_CALL)
+        next_pc = self.PC + 1
+        self.rA = self.rB = RNONE
+        self.valC = 0
+
+        if need_reg:
+            reg_byte = self.read_mem(next_pc, 1)
+            if self.STAT != AOK:
+                return
+            self.rA = reg_byte >> 4
+            self.rB = reg_byte & 0x0F
+            next_pc += 1
+
+        if need_valC:
+            self.valC = self.read_mem(next_pc, 8)
+            if self.STAT != AOK:
+                return
+            next_pc += 8
+
+        if need_reg:
+            if self.icode == I_IRMOVQ:
+                valid_regs = self.rA == RNONE and self.rB != RNONE
+            elif self.icode in (I_PUSHQ, I_POPQ):
+                valid_regs = self.rA != RNONE and self.rB == RNONE
+            elif self.icode in (I_RMMOVQ, I_MRMOVQ):
+                # 省略基址寄存器时，位移字段直接给出绝对地址。
+                valid_regs = self.rA != RNONE
+            else:
+                valid_regs = self.rA != RNONE and self.rB != RNONE
+            if not valid_regs:
+                self.STAT = INS
+                return
+
+        self.valP = next_pc
 
     def decode(self):
         """
@@ -134,9 +177,19 @@ class Y86Simulator:
         """
         srcA = RNONE
         srcB = RNONE
-        
-        # TODO: 请在此处实现译码阶段的完整逻辑，正确设置 srcA 和 srcB，并读取赋值给 valA 和 valB
-        pass
+
+        if self.icode in (I_RRMOVQ, I_RMMOVQ, I_ALU, I_PUSHQ):
+            srcA = self.rA
+        elif self.icode in (I_POPQ, I_RET):
+            srcA = RSP
+
+        if self.icode in (I_RMMOVQ, I_MRMOVQ, I_ALU):
+            srcB = self.rB
+        elif self.icode in (I_PUSHQ, I_POPQ, I_CALL, I_RET):
+            srcB = RSP
+
+        self.valA = self.REG[srcA]
+        self.valB = self.REG[srcB]
 
     def execute(self):
         """
@@ -155,14 +208,42 @@ class Y86Simulator:
                请使用 self.sign_extend() 将无符号数转为有符号数进行带符号运算和溢出判定。
         4. 条件判断 (针对 jXX 和 cmovXX)：调用 self.check_cond(self.ifun) 获取条件是否成立，赋值给 self.Cnd。
         """
-        self.valE = 0
         self.Cnd = False
-        
-        aluA = 0
-        aluB = 0
-        
-        # TODO: 请在此处实现执行阶段的完整逻辑，包含 ALU 运算、条件码更新和分支跳转判定
-        pass
+
+        if self.icode == I_ALU:
+            aluA = self.sign_extend(self.valA)
+            aluB = self.sign_extend(self.valB)
+            if self.ifun == 0:
+                result = aluB + aluA
+            elif self.ifun == 1:
+                result = aluB - aluA
+            elif self.ifun == 2:
+                result = aluB & aluA
+            else:
+                result = aluB ^ aluA
+
+            self.valE = self.uint64(result)
+            signed_result = self.sign_extend(self.valE)
+            self.CC["ZF"] = int(signed_result == 0)
+            self.CC["SF"] = int(signed_result < 0)
+            self.CC["OF"] = int(result != signed_result)
+            return
+
+        aluA = aluB = 0
+        if self.icode == I_RRMOVQ:
+            aluA = self.valA
+        elif self.icode == I_IRMOVQ:
+            aluA = self.valC
+        elif self.icode in (I_RMMOVQ, I_MRMOVQ):
+            aluA, aluB = self.valC, self.valB
+        elif self.icode in (I_CALL, I_PUSHQ):
+            aluA, aluB = -8, self.valB
+        elif self.icode in (I_RET, I_POPQ):
+            aluA, aluB = 8, self.valB
+
+        self.valE = self.uint64(aluB + aluA)
+        if self.icode in (I_JMP, I_RRMOVQ):
+            self.Cnd = bool(self.check_cond(self.ifun))
 
     def memory_stage(self):
         """
@@ -176,9 +257,15 @@ class Y86Simulator:
            如果是，调用 self.read_mem(addr, 8) 读取 8 字节数据，并赋值给 self.valM。
         """
         self.valM = 0
-        
-        # TODO: 请在此处实现访存阶段的完整读写逻辑
-        pass
+
+        if self.icode in (I_RMMOVQ, I_PUSHQ):
+            self.write_mem(self.valE, 8, self.valA)
+        elif self.icode == I_CALL:
+            self.write_mem(self.valE, 8, self.valP)
+        elif self.icode == I_MRMOVQ:
+            self.valM = self.read_mem(self.valE, 8)
+        elif self.icode in (I_POPQ, I_RET):
+            self.valM = self.read_mem(self.valA, 8)
 
     def write_back(self):
         """
@@ -193,9 +280,22 @@ class Y86Simulator:
         """
         dstE = RNONE
         dstM = RNONE
-        
-        # TODO: 请在此处实现寄存器写回的完整逻辑
-        pass
+
+        if self.icode in (I_IRMOVQ, I_ALU) or (self.icode == I_RRMOVQ and self.Cnd):
+            dstE = self.rB
+        elif self.icode in (I_PUSHQ, I_POPQ, I_CALL):
+            dstE = RSP
+        elif self.icode == I_RET and self.STAT == AOK:
+            # ret 成功读出返回地址后才更新栈指针。
+            dstE = RSP
+
+        if self.icode in (I_MRMOVQ, I_POPQ) and self.STAT == AOK:
+            dstM = self.rA
+
+        if dstE != RNONE:
+            self.REG[dstE] = self.valE
+        if dstM != RNONE:
+            self.REG[dstM] = self.valM
 
     def update_pc(self):
         """
@@ -207,15 +307,20 @@ class Y86Simulator:
         - ret 指令：PC 更新为从栈中弹出的返回地址 (valM)。
         - 其它默认情况：PC 顺序更新为下一条指令的地址 (valP)。
         """
-        # TODO: 请在此处实现 PC 更新逻辑
-        pass
+        if self.icode == I_CALL or (self.icode == I_JMP and self.Cnd):
+            self.PC = self.valC
+        elif self.icode == I_RET:
+            self.PC = self.valM
+        else:
+            self.PC = self.valP
 
     # ---------------- JSON 序列化输出 ----------------
     def dump_state(self):
         """将当前状态转存为字典"""
         mem_dump = {}
         for addr in range(0, self.mem_size, 8):
-            val = struct.unpack('<q', self.memory[addr:addr+8])[0]
+            word = self.memory[addr : addr + 8].ljust(8, b'\x00')
+            val = struct.unpack('<q', word)[0]
             if val != 0:
                 mem_dump[str(addr)] = val
 
